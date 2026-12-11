@@ -1,4 +1,4 @@
-name: Crypto Daily Suggestion Bot
+name: Daily Investment Suggestion Bot (Crypto + Stocks)
 
 on:
   schedule:
@@ -21,7 +21,7 @@ jobs:
       - name: Install dependencies
         run: pip install -r crypto_bot/requirements.txt
 
-      - name: Run crypto suggestion bot
+      - name: Run crypto + stock suggestion bot
         env:
           ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
         run: |
