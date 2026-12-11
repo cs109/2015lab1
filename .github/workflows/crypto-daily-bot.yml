@@ -1,0 +1,36 @@
+name: Crypto Daily Suggestion Bot
+
+on:
+  schedule:
+    - cron: '0 9 * * *'   # 9:00 AM UTC every day
+  workflow_dispatch:        # allow manual trigger from GitHub UI
+
+jobs:
+  suggest:
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repo
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+
+      - name: Install dependencies
+        run: pip install -r crypto_bot/requirements.txt
+
+      - name: Run crypto suggestion bot
+        env:
+          ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
+        run: |
+          cd crypto_bot
+          python bot.py | tee /tmp/suggestion.txt
+
+      - name: Upload suggestion as artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: crypto-suggestion-${{ github.run_id }}
+          path: crypto_bot/logs/
+          retention-days: 30
