@@ -355,14 +355,36 @@ Bullet list of 3–5 specific risks.
 
 ---
 
+## CONCLUSION: BEST BUY TODAY
+Compare your crypto pick and stock pick head-to-head and declare ONE winner — the single best opportunity to buy right now for maximum profit potential.
+
+**Winner: [SYMBOL] — [Name/Company]**
+
+Undervaluation case (be specific with numbers):
+- Current price vs fair value estimate: $X vs $X (X% undervalued)
+- Key undervaluation metric: [ATH distance % / P/E vs sector avg / market cap vs peers]
+- Catalyst that will close the gap: [specific event or condition]
+
+Profit potential:
+- Conservative target: $X (+X% from current, timeframe: X weeks/months)
+- Optimistic target: $X (+X% from current, timeframe: X months)
+- Risk/Reward ratio: X:1
+
+Why this beats the other pick today:
+- One concrete reason this has better upside than the alternative
+
+Action: BUY between $X–$X | Stop at $X | Take profit at $X
+
+---
+
 ## Disclaimer
-Standard investment disclaimer noting this is not financial advice.
+Standard investment disclaimer noting this is not financial advice. One sentence.
 
 Be direct, specific, and data-driven. No generic filler."""
 
     with client.messages.stream(
         model="claude-opus-4-6",
-        max_tokens=2500,
+        max_tokens=3500,
         thinking={"type": "adaptive"},
         messages=[{"role": "user", "content": prompt}],
     ) as stream:
