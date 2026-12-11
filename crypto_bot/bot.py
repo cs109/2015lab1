@@ -1,7 +1,8 @@
 """
-Daily Investment Suggestion Bot
-Fetches top losers from crypto (CoinGecko) and stock market (Yahoo Finance)
-and uses Claude to suggest the best opportunity in each category.
+Daily Investment Suggestion Bot — Deep Analysis Edition
+Fetches top losers from crypto (CoinGecko) and stocks (Yahoo Finance),
+enriches with macro regime, fear/greed, sector rotation, news headlines,
+and VIX data, then uses Claude with extended thinking for deep analysis.
 """
 
 import os
@@ -11,19 +12,42 @@ import anthropic
 from datetime import datetime
 
 
-COINGECKO_URL = (
+# ── Data source URLs ────────────────────────────────────────────────────────
+
+COINGECKO_LOSERS_URL = (
     "https://api.coingecko.com/api/v3/coins/markets"
-    "?vs_currency=usd"
-    "&order=price_change_percentage_24h_asc"
-    "&per_page=20"
-    "&page=1"
-    "&sparkline=false"
-    "&price_change_percentage=24h"
+    "?vs_currency=usd&order=price_change_percentage_24h_asc"
+    "&per_page=20&page=1&sparkline=false&price_change_percentage=24h"
+)
+COINGECKO_GLOBAL_URL = "https://api.coingecko.com/api/v3/global"
+FEAR_GREED_URL = "https://api.alternative.me/fng/?limit=1&format=json"
+CRYPTOPANIC_URL = (
+    "https://cryptopanic.com/api/free/v1/posts/"
+    "?auth_token=free&public=true&kind=news&filter=hot"
 )
 
 YAHOO_LOSERS_URL = (
     "https://query1.finance.yahoo.com/v1/finance/screener/predefined/saved"
     "?formatted=false&lang=en-US&region=US&scrIds=day_losers&start=0&count=25"
+)
+# Sector ETFs to gauge rotation (SPY=market, ^VIX=volatility)
+SECTOR_TICKERS = {
+    "SPY": "S&P 500",
+    "^VIX": "VIX (Fear)",
+    "XLK": "Technology",
+    "XLF": "Financials",
+    "XLE": "Energy",
+    "XLV": "Healthcare",
+    "XLI": "Industrials",
+    "XLY": "Consumer Disc.",
+    "XLP": "Consumer Staples",
+    "XLU": "Utilities",
+    "GLD": "Gold",
+    "TLT": "Long-Term Bonds",
+}
+YAHOO_QUOTE_URL = (
+    "https://query1.finance.yahoo.com/v8/finance/chart/{ticker}"
+    "?interval=1d&range=5d"
 )
 
 HEADERS = {
@@ -35,11 +59,12 @@ HEADERS = {
 }
 
 
+# ── Data fetchers ────────────────────────────────────────────────────────────
+
 def fetch_crypto_losers() -> list[dict]:
-    """Fetch top 20 crypto losers from CoinGecko (sorted by 24h % change ascending)."""
-    response = requests.get(COINGECKO_URL, headers=HEADERS, timeout=15)
-    response.raise_for_status()
-    coins = response.json()
+    """Top 20 crypto losers (24h) from CoinGecko."""
+    r = requests.get(COINGECKO_LOSERS_URL, headers=HEADERS, timeout=15)
+    r.raise_for_status()
     return [
         {
             "rank": c.get("market_cap_rank"),
@@ -54,22 +79,73 @@ def fetch_crypto_losers() -> list[dict]:
             "ath": c.get("ath"),
             "ath_change_pct": c.get("ath_change_percentage"),
         }
-        for c in coins
+        for c in r.json()
         if c.get("price_change_percentage_24h") is not None
         and c.get("price_change_percentage_24h") < 0
     ]
 
 
-def fetch_stock_losers() -> list[dict]:
-    """Fetch top 25 US stock market losers from Yahoo Finance screener."""
-    response = requests.get(YAHOO_LOSERS_URL, headers=HEADERS, timeout=15)
-    response.raise_for_status()
-    data = response.json()
+def fetch_crypto_global() -> dict:
+    """Global crypto market stats: BTC dominance, total market cap, altcoin season."""
+    try:
+        r = requests.get(COINGECKO_GLOBAL_URL, headers=HEADERS, timeout=10)
+        r.raise_for_status()
+        d = r.json().get("data", {})
+        return {
+            "total_market_cap_usd": d.get("total_market_cap", {}).get("usd"),
+            "total_volume_24h_usd": d.get("total_volume", {}).get("usd"),
+            "btc_dominance_pct": d.get("market_cap_percentage", {}).get("btc"),
+            "eth_dominance_pct": d.get("market_cap_percentage", {}).get("eth"),
+            "active_cryptocurrencies": d.get("active_cryptocurrencies"),
+            "market_cap_change_24h_pct": d.get("market_cap_change_percentage_24h_usd"),
+        }
+    except Exception as e:
+        print(f"  WARNING: Crypto global fetch failed — {e}")
+        return {}
 
+
+def fetch_fear_greed() -> dict:
+    """Crypto Fear & Greed Index from Alternative.me (0=Extreme Fear, 100=Extreme Greed)."""
+    try:
+        r = requests.get(FEAR_GREED_URL, headers=HEADERS, timeout=10)
+        r.raise_for_status()
+        item = r.json().get("data", [{}])[0]
+        return {
+            "value": int(item.get("value", 0)),
+            "classification": item.get("value_classification", "Unknown"),
+            "timestamp": item.get("timestamp"),
+        }
+    except Exception as e:
+        print(f"  WARNING: Fear & Greed fetch failed — {e}")
+        return {}
+
+
+def fetch_crypto_news() -> list[dict]:
+    """Latest hot crypto news headlines from CryptoPanic (free tier)."""
+    try:
+        r = requests.get(CRYPTOPANIC_URL, headers=HEADERS, timeout=10)
+        r.raise_for_status()
+        results = r.json().get("results", [])
+        return [
+            {
+                "title": n.get("title"),
+                "source": n.get("source", {}).get("title"),
+                "published_at": n.get("published_at"),
+                "currencies": [c.get("code") for c in n.get("currencies", [])],
+            }
+            for n in results[:10]
+        ]
+    except Exception as e:
+        print(f"  WARNING: Crypto news fetch failed — {e}")
+        return []
+
+
+def fetch_stock_losers() -> list[dict]:
+    """Top 25 US stock market losers from Yahoo Finance screener."""
+    r = requests.get(YAHOO_LOSERS_URL, headers=HEADERS, timeout=15)
+    r.raise_for_status()
     quotes = (
-        data.get("finance", {})
-        .get("result", [{}])[0]
-        .get("quotes", [])
+        r.json().get("finance", {}).get("result", [{}])[0].get("quotes", [])
     )
     return [
         {
@@ -79,12 +155,13 @@ def fetch_stock_losers() -> list[dict]:
             "change_pct": q.get("regularMarketChangePercent"),
             "change_usd": q.get("regularMarketChange"),
             "volume": q.get("regularMarketVolume"),
-            "avg_volume": q.get("averageDailyVolume3Month"),
+            "avg_volume_3m": q.get("averageDailyVolume3Month"),
             "market_cap_usd": q.get("marketCap"),
             "pe_ratio": q.get("trailingPE"),
             "52w_high": q.get("fiftyTwoWeekHigh"),
             "52w_low": q.get("fiftyTwoWeekLow"),
             "sector": q.get("sector"),
+            "industry": q.get("industry"),
         }
         for q in quotes
         if q.get("regularMarketChangePercent") is not None
@@ -92,53 +169,200 @@ def fetch_stock_losers() -> list[dict]:
     ]
 
 
-def analyze_with_claude(crypto_losers: list[dict], stock_losers: list[dict]) -> str:
-    """Send both losers datasets to Claude for combined investment suggestions."""
+def fetch_market_context() -> dict:
+    """Fetch SPY, VIX, and sector ETF performance for macro regime detection."""
+    context = {}
+    for ticker, label in SECTOR_TICKERS.items():
+        try:
+            url = YAHOO_QUOTE_URL.format(ticker=ticker)
+            r = requests.get(url, headers=HEADERS, timeout=10)
+            r.raise_for_status()
+            chart = r.json().get("chart", {}).get("result", [{}])[0]
+            meta = chart.get("meta", {})
+            closes = chart.get("indicators", {}).get("quote", [{}])[0].get("close", [])
+            # Filter out None values
+            closes = [c for c in closes if c is not None]
+            if len(closes) >= 2:
+                change_pct = ((closes[-1] - closes[-2]) / closes[-2]) * 100
+                week_change_pct = ((closes[-1] - closes[0]) / closes[0]) * 100
+            else:
+                change_pct = None
+                week_change_pct = None
+            context[ticker] = {
+                "label": label,
+                "price": meta.get("regularMarketPrice"),
+                "change_1d_pct": round(change_pct, 2) if change_pct is not None else None,
+                "change_5d_pct": round(week_change_pct, 2) if week_change_pct is not None else None,
+            }
+        except Exception as e:
+            print(f"  WARNING: Market context fetch failed for {ticker} — {e}")
+    return context
+
+
+def _derive_market_regime(context: dict, fear_greed: dict) -> str:
+    """Derive a simple market regime label from VIX + SPY + Fear&Greed."""
+    vix = context.get("^VIX", {}).get("price")
+    spy_1d = context.get("SPY", {}).get("change_1d_pct")
+    spy_5d = context.get("SPY", {}).get("change_5d_pct")
+    fg = fear_greed.get("value")
+
+    regime_signals = []
+    if vix is not None:
+        if vix > 30:
+            regime_signals.append("HIGH FEAR (VIX>30)")
+        elif vix > 20:
+            regime_signals.append("ELEVATED FEAR (VIX 20-30)")
+        else:
+            regime_signals.append("LOW FEAR (VIX<20)")
+
+    if spy_5d is not None:
+        if spy_5d < -3:
+            regime_signals.append("MARKET DOWNTREND (SPY -5d)")
+        elif spy_5d > 2:
+            regime_signals.append("MARKET UPTREND (SPY +5d)")
+        else:
+            regime_signals.append("MARKET SIDEWAYS (SPY flat 5d)")
+
+    if fg is not None:
+        if fg <= 25:
+            regime_signals.append("EXTREME FEAR sentiment")
+        elif fg <= 44:
+            regime_signals.append("FEAR sentiment")
+        elif fg <= 55:
+            regime_signals.append("NEUTRAL sentiment")
+        elif fg <= 75:
+            regime_signals.append("GREED sentiment")
+        else:
+            regime_signals.append("EXTREME GREED sentiment")
+
+    return " | ".join(regime_signals) if regime_signals else "UNKNOWN"
+
+
+# ── Claude analysis ──────────────────────────────────────────────────────────
+
+def analyze_with_claude(
+    crypto_losers: list[dict],
+    stock_losers: list[dict],
+    crypto_global: dict,
+    fear_greed: dict,
+    crypto_news: list[dict],
+    market_context: dict,
+) -> str:
+    """Deep analysis using Claude with extended thinking and all enriched data."""
     client = anthropic.Anthropic(api_key=os.environ.get("ANTHROPIC_API_KEY"))
     today = datetime.now().strftime("%B %d, %Y")
+    regime = _derive_market_regime(market_context, fear_greed)
 
-    prompt = f"""Today is {today}. Below are the top losers from both the crypto market and the US stock market.
+    # Format sector performance table
+    sector_lines = []
+    for ticker, data in market_context.items():
+        label = data.get("label", ticker)
+        price = data.get("price", "N/A")
+        d1 = data.get("change_1d_pct")
+        d5 = data.get("change_5d_pct")
+        d1_str = f"{d1:+.2f}%" if d1 is not None else "N/A"
+        d5_str = f"{d5:+.2f}%" if d5 is not None else "N/A"
+        sector_lines.append(f"  {ticker:6s} ({label:20s}): {price:>10}  1d: {d1_str:>8}  5d: {d5_str:>8}")
+    sector_table = "\n".join(sector_lines)
 
-=== CRYPTO TOP LOSERS (CoinGecko, 24h) ===
+    # Format news
+    news_lines = [
+        f"  [{n.get('source','?')}] {n.get('title','')} | coins: {', '.join(n.get('currencies',[]) or ['general'])}"
+        for n in crypto_news[:8]
+    ]
+    news_text = "\n".join(news_lines) if news_lines else "  No headlines available."
+
+    prompt = f"""Today is {today}.
+
+You are a professional investment analyst applying a rigorous framework combining:
+- Macro regime analysis (top-down: market environment before individual picks)
+- Technical context (is this a healthy dip or structural breakdown?)
+- Fundamental quality filter (market cap, volume, sector, valuation)
+- News catalyst awareness (is the drop news-driven or sector rotation?)
+- Risk/reward discipline (mean reversion potential vs continued decline)
+
+━━━ MACRO & MARKET ENVIRONMENT ━━━
+
+Current Regime: {regime}
+
+Crypto Fear & Greed Index: {fear_greed.get('value', 'N/A')} / 100 — {fear_greed.get('classification', 'N/A')}
+
+Global Crypto Market:
+  Total Market Cap: ${crypto_global.get('total_market_cap_usd', 0):,.0f}
+  24h Market Cap Change: {crypto_global.get('market_cap_change_24h_pct', 'N/A')}%
+  BTC Dominance: {crypto_global.get('btc_dominance_pct', 'N/A')}%
+  ETH Dominance: {crypto_global.get('eth_dominance_pct', 'N/A')}%
+
+US Market & Sector Performance (1d / 5d):
+{sector_table}
+
+━━━ CRYPTO NEWS CATALYSTS (last 10 hot headlines) ━━━
+{news_text}
+
+━━━ CRYPTO TOP LOSERS (CoinGecko, 24h) ━━━
 {json.dumps(crypto_losers, indent=2)}
 
-=== STOCK MARKET TOP LOSERS (Yahoo Finance, today) ===
+━━━ US STOCK TOP LOSERS (Yahoo Finance, today) ━━━
 {json.dumps(stock_losers, indent=2)}
 
-Please analyze both datasets and provide TWO investment suggestions — one for crypto and one for stocks.
+━━━ YOUR TASK ━━━
+
+Using the FULL context above — macro regime, fear/greed, sector rotation, news catalysts, and loser data — provide TWO deeply-reasoned investment suggestions (one crypto, one stock).
+
+For each pick, apply this analysis framework:
+
+1. MACRO FIT: Does the current market regime support dip-buying? (VIX level, SPY trend, Fear/Greed)
+2. CATALYST CHECK: Is today's drop news-driven (avoid) or sector/macro rotation (potential opportunity)?
+3. QUALITY FILTER: Market cap rank, volume vs average (unusual selling = institutional exit risk), ATH distance
+4. TECHNICAL SIGNAL: Where is price relative to 52w range? Is this a support level or a falling knife?
+5. RECOVERY THESIS: Specific reason this asset recovers (not just "it dropped"). What is the catalyst?
+6. RISK SIZING: Suggested position sizing context (conviction level: low/medium/high)
 
 Format your response with these sections:
 
-## Crypto Market Overview
-Brief summary of the crypto losers landscape today.
-
-## Best Crypto Pick
-Name the coin, current price, and % drop. Explain why it stands out (consider: market cap rank, volume vs avg, distance from ATH, dip magnitude, recovery potential).
-
-## Crypto Risk Factors
-Key risks for this pick.
+## Market Regime Summary
+One paragraph: what does today's macro environment say about dip-buying risk in crypto and stocks?
 
 ---
 
-## Stock Market Overview
-Brief summary of the stock losers landscape today.
+## Best Crypto Pick
+**[SYMBOL] — [Name]** | Price: $X | Drop: X%
+- Macro Fit: ...
+- Catalyst Check: ...
+- Quality Filter: ...
+- Technical Signal: ...
+- Recovery Thesis: ...
+- Conviction: Low / Medium / High
+- Entry Zone: $X–$X | Stop: $X | Target: $X
+
+## Crypto Risk Factors
+Bullet list of 3–5 specific risks.
+
+---
 
 ## Best Stock Pick
-Name the stock (ticker + company), current price, and % drop. Explain why it stands out (consider: market cap, sector, P/E ratio, volume vs average, 52-week range position).
+**[TICKER] — [Company]** | Price: $X | Drop: X% | Sector: X
+- Macro Fit: ...
+- Catalyst Check: ...
+- Quality Filter: ...
+- Technical Signal: ...
+- Recovery Thesis: ...
+- Conviction: Low / Medium / High
+- Entry Zone: $X–$X | Stop: $X | Target: $X
 
 ## Stock Risk Factors
-Key risks for this pick.
+Bullet list of 3–5 specific risks.
 
 ---
 
 ## Disclaimer
-Standard investment disclaimer.
+Standard investment disclaimer noting this is not financial advice.
 
-Be concise and direct. No fluff."""
+Be direct, specific, and data-driven. No generic filler."""
 
     with client.messages.stream(
         model="claude-opus-4-6",
-        max_tokens=1500,
+        max_tokens=2500,
         thinking={"type": "adaptive"},
         messages=[{"role": "user", "content": prompt}],
     ) as stream:
@@ -147,57 +371,91 @@ Be concise and direct. No fluff."""
     return "\n".join(b.text for b in response.content if b.type == "text")
 
 
-def run_daily_suggestion():
-    """Main entry point: fetch crypto + stock losers, analyze, print and save."""
-    timestamp = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
-    print(f"\n{'='*60}")
-    print(f"  Daily Investment Suggestion Bot — {timestamp}")
-    print(f"{'='*60}\n")
+# ── Main entry point ─────────────────────────────────────────────────────────
 
-    # --- Crypto ---
-    print("Fetching crypto top losers from CoinGecko...")
+def run_daily_suggestion():
+    """Fetch all data, run deep analysis, print and save report."""
+    timestamp = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+    print(f"\n{'='*65}")
+    print(f"  Daily Investment Suggestion Bot (Deep Analysis) — {timestamp}")
+    print(f"{'='*65}\n")
+
+    # ── Crypto data ──
+    print("Fetching crypto top losers...")
     crypto_losers = []
     try:
         crypto_losers = fetch_crypto_losers()
-        print(f"  Found {len(crypto_losers)} crypto losers.")
+        print(f"  {len(crypto_losers)} crypto losers found.")
     except requests.RequestException as e:
-        print(f"  WARNING: Crypto fetch failed — {e}")
+        print(f"  WARNING: {e}")
 
-    # --- Stocks ---
-    print("Fetching stock top losers from Yahoo Finance...")
+    print("Fetching global crypto market data...")
+    crypto_global = fetch_crypto_global()
+    if crypto_global:
+        print(f"  BTC dominance: {crypto_global.get('btc_dominance_pct', '?'):.1f}%")
+
+    print("Fetching Fear & Greed Index...")
+    fear_greed = fetch_fear_greed()
+    if fear_greed:
+        print(f"  Fear & Greed: {fear_greed.get('value')} ({fear_greed.get('classification')})")
+
+    print("Fetching crypto news headlines...")
+    crypto_news = fetch_crypto_news()
+    print(f"  {len(crypto_news)} headlines fetched.")
+
+    # ── Stock data ──
+    print("Fetching stock top losers...")
     stock_losers = []
     try:
         stock_losers = fetch_stock_losers()
-        print(f"  Found {len(stock_losers)} stock losers.")
+        print(f"  {len(stock_losers)} stock losers found.")
     except requests.RequestException as e:
-        print(f"  WARNING: Stock fetch failed — {e}")
+        print(f"  WARNING: {e}")
+
+    print("Fetching market context (SPY, VIX, sectors)...")
+    market_context = fetch_market_context()
+    vix = market_context.get("^VIX", {}).get("price")
+    spy_1d = market_context.get("SPY", {}).get("change_1d_pct")
+    if vix:
+        print(f"  VIX: {vix:.2f} | SPY 1d: {spy_1d:+.2f}%")
 
     if not crypto_losers and not stock_losers:
-        print("No data available. Skipping analysis.")
+        print("\nNo loser data available. Skipping analysis.")
         return
 
-    print("\nSending data to Claude for analysis...\n")
+    print("\nRunning deep analysis with Claude (extended thinking)...\n")
     try:
-        suggestion = analyze_with_claude(crypto_losers, stock_losers)
+        suggestion = analyze_with_claude(
+            crypto_losers, stock_losers,
+            crypto_global, fear_greed, crypto_news, market_context,
+        )
     except anthropic.APIError as e:
         print(f"ERROR: Claude API call failed — {e}")
         return
 
     print(suggestion)
 
-    # Save to file
+    # ── Save report ──
     log_dir = os.path.join(os.path.dirname(__file__), "logs")
     os.makedirs(log_dir, exist_ok=True)
     date_str = datetime.now().strftime("%Y-%m-%d")
     log_file = os.path.join(log_dir, f"suggestion_{date_str}.txt")
+
     with open(log_file, "w") as f:
-        f.write(f"Daily Investment Suggestion — {timestamp}\n")
-        f.write("=" * 60 + "\n\n")
+        f.write(f"Daily Investment Suggestion (Deep Analysis) — {timestamp}\n")
+        f.write("=" * 65 + "\n\n")
+        f.write(f"Market Regime: {_derive_market_regime(market_context, fear_greed)}\n")
+        f.write(f"Fear & Greed: {fear_greed.get('value','?')} ({fear_greed.get('classification','?')})\n\n")
         f.write(suggestion)
-        f.write("\n\n--- Raw Crypto Losers ---\n")
-        f.write(json.dumps(crypto_losers, indent=2))
-        f.write("\n\n--- Raw Stock Losers ---\n")
-        f.write(json.dumps(stock_losers, indent=2))
+        f.write("\n\n--- Raw Data ---\n")
+        f.write(json.dumps({
+            "crypto_losers": crypto_losers,
+            "stock_losers": stock_losers,
+            "crypto_global": crypto_global,
+            "fear_greed": fear_greed,
+            "crypto_news": crypto_news,
+            "market_context": market_context,
+        }, indent=2))
 
     print(f"\n[Saved to {log_file}]")
 
