@@ -7,9 +7,14 @@ and VIX data, then uses Claude with extended thinking for deep analysis.
 
 import os
 import json
+import time
 import requests
+import feedparser
 import anthropic
 from datetime import datetime
+from vaderSentiment.vaderSentiment import SentimentIntensityAnalyzer
+
+_vader = SentimentIntensityAnalyzer()
 
 
 # ── Data source URLs ────────────────────────────────────────────────────────
@@ -21,10 +26,14 @@ COINGECKO_LOSERS_URL = (
 )
 COINGECKO_GLOBAL_URL = "https://api.coingecko.com/api/v3/global"
 FEAR_GREED_URL = "https://api.alternative.me/fng/?limit=1&format=json"
-CRYPTOPANIC_URL = (
-    "https://cryptopanic.com/api/free/v1/posts/"
-    "?auth_token=free&public=true&kind=news&filter=hot"
-)
+
+# Multiple RSS feeds tried in order — fallback if one is blocked by datacenter IPs
+CRYPTO_NEWS_RSS_FEEDS = [
+    "https://cointelegraph.com/rss",
+    "https://www.coindesk.com/arc/outboundfeeds/rss/",
+    "https://decrypt.co/feed",
+    "https://bitcoinmagazine.com/feed",
+]
 
 YAHOO_LOSERS_URL = (
     "https://query1.finance.yahoo.com/v1/finance/screener/predefined/saved"
@@ -49,6 +58,7 @@ YAHOO_QUOTE_URL = (
     "https://query1.finance.yahoo.com/v8/finance/chart/{ticker}"
     "?interval=1d&range=5d"
 )
+YAHOO_DELAY_SEC = 1.0   # pause between Yahoo calls to avoid 429s
 
 HEADERS = {
     "User-Agent": (
@@ -120,30 +130,59 @@ def fetch_fear_greed() -> dict:
         return {}
 
 
-def fetch_crypto_news() -> list[dict]:
-    """Latest hot crypto news headlines from CryptoPanic (free tier)."""
-    try:
-        r = requests.get(CRYPTOPANIC_URL, headers=HEADERS, timeout=10)
-        r.raise_for_status()
-        results = r.json().get("results", [])
-        return [
-            {
-                "title": n.get("title"),
-                "source": n.get("source", {}).get("title"),
-                "published_at": n.get("published_at"),
-                "currencies": [c.get("code") for c in n.get("currencies", [])],
-            }
-            for n in results[:10]
-        ]
-    except Exception as e:
-        print(f"  WARNING: Crypto news fetch failed — {e}")
-        return []
+def fetch_crypto_news() -> list:
+    """
+    Fetch crypto news from multiple RSS feeds with fallback.
+    Tries CoinTelegraph → CoinDesk → Decrypt → Bitcoin Magazine.
+    VADER-scores every headline; sorts by sentiment impact magnitude.
+    """
+    for feed_url in CRYPTO_NEWS_RSS_FEEDS:
+        try:
+            feed = feedparser.parse(feed_url)
+            if not feed.entries:
+                print(f"  WARNING: No entries from {feed_url}, trying next source.")
+                continue
+            items = []
+            for entry in feed.entries[:15]:
+                title = entry.get("title", "").strip()
+                if not title:
+                    continue
+                score = _vader.polarity_scores(title)
+                items.append({
+                    "title":           title,
+                    "source":          feed.feed.get("title", feed_url),
+                    "published":       entry.get("published", ""),
+                    "sentiment":       round(score["compound"], 3),
+                    "sentiment_label": (
+                        "bullish" if score["compound"] >= 0.05
+                        else "bearish" if score["compound"] <= -0.05
+                        else "neutral"
+                    ),
+                })
+            if items:
+                items.sort(key=lambda x: abs(x["sentiment"]), reverse=True)
+                print(f"  News source: {feed.feed.get('title', feed_url)}")
+                return items[:10]
+        except Exception as e:
+            print(f"  WARNING: RSS feed {feed_url} failed — {e}")
+    print("  WARNING: All crypto news RSS feeds failed.")
+    return []
+
+
+def _yahoo_get(url: str, timeout: int = 15) -> requests.Response:
+    """GET a Yahoo Finance URL; retries once after a 3-s back-off on 429."""
+    r = requests.get(url, headers=HEADERS, timeout=timeout)
+    if r.status_code == 429:
+        print("  WARNING: Yahoo 429 — waiting 3 s before retry.")
+        time.sleep(3)
+        r = requests.get(url, headers=HEADERS, timeout=timeout)
+    r.raise_for_status()
+    return r
 
 
 def fetch_stock_losers() -> list[dict]:
     """Top 25 US stock market losers from Yahoo Finance screener."""
-    r = requests.get(YAHOO_LOSERS_URL, headers=HEADERS, timeout=15)
-    r.raise_for_status()
+    r = _yahoo_get(YAHOO_LOSERS_URL, timeout=15)
     quotes = (
         r.json().get("finance", {}).get("result", [{}])[0].get("quotes", [])
     )
@@ -174,9 +213,9 @@ def fetch_market_context() -> dict:
     context = {}
     for ticker, label in SECTOR_TICKERS.items():
         try:
+            time.sleep(YAHOO_DELAY_SEC)          # rate-limit guard between calls
             url = YAHOO_QUOTE_URL.format(ticker=ticker)
-            r = requests.get(url, headers=HEADERS, timeout=10)
-            r.raise_for_status()
+            r = _yahoo_get(url, timeout=10)
             chart = r.json().get("chart", {}).get("result", [{}])[0]
             meta = chart.get("meta", {})
             closes = chart.get("indicators", {}).get("quote", [{}])[0].get("close", [])
